@@ -1,0 +1,236 @@
+name: 🔄 API Refactor Sync
+
+on:
+  pull_request_target:
+    types: [ closed ]
+    branches:
+      - master
+    paths:
+      - 'api/**'
+
+permissions: write-all
+env:
+  ACTIONS_RUNNER_DEBUG: true
+
+jobs:
+  sync-to-refactor:
+    name: Sync API Changes to Refactor Branch
+    # Only run if PR was merged (not just closed)
+    if: github.event.pull_request.merged == true
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Get PR diff and files
+        id: pr_details
+        run: |
+          # Get the list of changed files in the merged PR
+          CHANGED_FILES=$(git diff --name-only ${{ github.event.pull_request.base.sha }} ${{ github.event.pull_request.merge_commit_sha }})
+          echo "Changed files:"
+          echo "$CHANGED_FILES"
+          
+          # Check if any files in api/ were changed
+          API_CHANGES=$(echo "$CHANGED_FILES" | grep '^api/' || true)
+          
+          if [ -n "$API_CHANGES" ]; then
+            echo "has_api_changes=true" >> $GITHUB_OUTPUT
+            echo "API changes detected:"
+            echo "$API_CHANGES"
+          
+            # Store the changed files for the issue
+            echo "changed_files<<EOF" >> $GITHUB_OUTPUT
+            echo "$API_CHANGES" >> $GITHUB_OUTPUT
+            echo "EOF" >> $GITHUB_OUTPUT
+          else
+            echo "has_api_changes=false" >> $GITHUB_OUTPUT
+            echo "No API changes detected"
+          fi
+
+      - name: Create migration issue for Copilot
+        id: create-issue
+        if: steps.pr_details.outputs.has_api_changes == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.PAT }}
+        run: |
+            PR_NUMBER="${{ github.event.pull_request.number }}"
+            PR_TITLE="${{ github.event.pull_request.title }}"
+            PR_AUTHOR="${{ github.event.pull_request.user.login }}"
+            PR_MERGED_BY="${{ github.event.pull_request.merged_by.login }}"
+            PR_URL="${{ github.event.pull_request.html_url }}"
+            CHANGED_FILES="${{ steps.pr_details.outputs.changed_files }}"
+            
+            # Create issue body with clear instructions for Copilot
+            issue_body=$(cat << 'EOF'
+            ## 🔄 Port API Changes to NestJS Refactor Branch
+            
+            ### Task
+            Port the changes from PR #${{ github.event.pull_request.number }} to the `api-refactor` branch, which uses NestJS architecture instead of Express.
+            
+            ### Original PR Details
+            - **PR:** [#${{ github.event.pull_request.number }}](${{ github.event.pull_request.html_url }})
+            - **Title:** ${{ github.event.pull_request.title }}
+            - **Author:** @${{ github.event.pull_request.user.login }}
+            - **Merged by:** @${{ github.event.pull_request.merged_by.login }}
+            
+            ### Changed Files (Express/SQLite version)
+            ```
+            ${{ steps.pr_details.outputs.changed_files }}
+            ```
+            
+            ### Original Changes Description
+            ${{ github.event.pull_request.body }}
+            
+            ### Instructions
+            Please port these changes to the `api-refactor` branch following these guidelines:
+            
+            1. **Analyze the original changes** in the master branch (Express + SQLite)
+            2. **Identify the equivalent files/modules** in the api-refactor branch (NestJS)
+            3. **Apply the same functional changes** using NestJS patterns:
+               - Controllers for routes
+               - Services for business logic
+               - DTOs for data validation
+               - Repository pattern for data access
+            4. **Create a new branch** from `api-refactor` for your changes
+            5. **Create a PR** to merge your changes into `api-refactor`
+            6. **Ensure tests pass** and code quality is maintained
+            
+            ### Architecture Notes
+            - Master branch: Express + SQLite + repository pattern
+            - api-refactor branch: NestJS + TypeORM/Prisma + dependency injection
+            - Focus on maintaining the same business logic and API contracts
+            - Follow NestJS best practices and the existing code structure in api-refactor
+            
+            ### Links
+            - [Original PR](${{ github.event.pull_request.html_url }})
+            - [Master branch API code](https://github.com/${{ github.repository }}/tree/master/api)
+            - [Refactor branch API code](https://github.com/${{ github.repository }}/tree/api-refactor/api)
+            
+            ---
+            *This issue was automatically created by the API Refactor Sync workflow.*
+            EOF
+            )
+            
+            # Ensure required labels exist
+            echo "Creating labels if they don't exist..."
+            
+            gh label create "api-refactor-sync" \
+              --description "Issues for porting API changes to NestJS refactor branch" \
+              --color "0052CC" \
+              --repo "${{ github.repository }}" || echo "Label 'api-refactor-sync' already exists"
+            
+            gh label create "migration-task" \
+              --description "Code migration tasks" \
+              --color "7057ff" \
+              --repo "${{ github.repository }}" || echo "Label 'migration-task' already exists"
+            
+            # Get repository and Copilot agent IDs
+            echo "Fetching repository and Copilot agent information..."
+            
+            # Query for repository ID and Copilot agent
+            repo_query='query {
+              repository(owner: "${{ github.event.repository.owner.login }}", name: "${{ github.event.repository.name }}") {
+                id
+                suggestedActors(capabilities: [CAN_BE_ASSIGNED], first: 100) {
+                  nodes {
+                    login
+                    __typename
+                    ... on Bot {
+                      id
+                    }
+                  }
+                }
+              }
+            }'
+            
+            repo_response=$(gh api graphql -f query="$repo_query")
+            repository_id=$(echo "$repo_response" | jq -r '.data.repository.id')
+            copilot_id=$(echo "$repo_response" | jq -r '.data.repository.suggestedActors.nodes[] | select(.login == "copilot-swe-agent") | .id')
+            
+            if [[ -z "$copilot_id" || "$copilot_id" == "null" ]]; then
+              echo "⚠️ Copilot agent not available in this repository"
+              echo "Available actors: $(echo "$repo_response" | jq -r '.data.repository.suggestedActors.nodes[].login')"
+              exit 1
+            fi
+            
+            echo "Found repository ID: $repository_id"
+            echo "Found Copilot agent ID: $copilot_id"
+            
+            # Create issue and assign to Copilot in one GraphQL mutation
+            echo "Creating issue and assigning to Copilot..."
+            
+            # Escape double quotes in issue_body for JSON
+            escaped_body=$(echo "$issue_body" | jq -Rs .)
+            
+            create_mutation=$(cat <<EOF
+            mutation {
+              createIssue(input: {
+                repositoryId: "$repository_id",
+                title: "🔄 Port PR #$PR_NUMBER changes to NestJS (api-refactor)",
+                body: $escaped_body,
+                assigneeIds: ["$copilot_id"],
+                agentAssignment: {
+                  targetRepositoryId: "$repository_id",
+                  baseRef: "api-refactor",
+                  customInstructions: "Please port these changes to the NestJS refactor branch using the api-specialist agent configuration. Review the Express code changes and implement equivalent functionality in NestJS following the existing architecture patterns in the api-refactor branch."
+                  customAgent: "api-specialist"
+                }
+              }) {
+                issue {
+                  id
+                  number
+                  url
+                  title
+                  assignees(first: 10) {
+                    nodes {
+                      login
+                    }
+                  }
+                }
+              }
+            }
+            EOF
+            )
+            
+            response=$(gh api graphql \
+              -f query="$create_mutation" \
+              -H 'GraphQL-Features: issues_copilot_assignment_api_support,coding_agent_model_selection')
+            
+            # Extract issue details from response
+            issue_number=$(echo "$response" | jq -r '.data.createIssue.issue.number')
+            issue_url=$(echo "$response" | jq -r '.data.createIssue.issue.url')
+            assignees=$(echo "$response" | jq -r '.data.createIssue.issue.assignees.nodes[].login')
+            
+            if [[ -z "$issue_number" || "$issue_number" == "null" ]]; then
+              echo "❌ Failed to create issue"
+              echo "API response: $response"
+              exit 1
+            fi
+            
+            echo "✅ Created issue #$issue_number"
+            echo "🔗 Issue URL: $issue_url"
+            
+            if echo "$assignees" | grep -q "copilot"; then
+              echo "✅ Successfully assigned issue to Copilot"
+            else
+              echo "⚠️ Issue created but Copilot assignment may have failed"
+              echo "Assignees: $assignees"
+            fi
+            
+            # Add labels to the issue (GraphQL createIssue doesn't support labels directly)
+            gh api \
+              --method POST \
+              -H "Accept: application/vnd.github+json" \
+              -H "X-GitHub-Api-Version: 2022-11-28" \
+              "/repos/${{ github.repository }}/issues/$issue_number/labels" \
+              -f labels[]='api-refactor-sync' \
+              -f labels[]='migration-task'
+            
+            echo "issue_number=$issue_number" >> $GITHUB_OUTPUT
+            echo "issue_url=$issue_url" >> $GITHUB_OUTPUT
+
+
