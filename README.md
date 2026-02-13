@@ -17,10 +17,8 @@ A hands-on workshop demonstrating how to use GitHub Copilot's Planning Agent to 
 This workshop guides you through refactoring the **OctoCAT Supply Chain Management Application** from Express.js to NestJS using GitHub Copilot's Planning Agent. You'll learn how to:
 
 1. Create a comprehensive migration plan for foundational changes
-2. Migrate from SQLite3 to TypeORM entities
-3. Convert Express routes to NestJS modules and controllers
-4. Parallelize migration tasks using GitHub Code Agent with remote MCP (or with local subagents)
-5. Leverage Copilot Planning Mode to orchestrate complex refactoring workflows (Alternatively you can try parallel subagents in VS Code)
+2. Parallelize migration tasks using GitHub Code Agent with remote MCP (or with local subagents)
+3. Leverage Copilot Planning Mode to orchestrate complex refactoring workflows (Alternatively you can try parallel subagents in VS Code)
 
 ### Migration Plan
 
